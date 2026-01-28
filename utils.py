@@ -33,6 +33,37 @@ def set_dataset_aigc(csv_file, bs, data_set, num_workers, preprocess, num_patch,
 
     return loader
 
+
+def set_dataset_aigc_charm(csv_file, bs, data_set, num_workers, preprocess, num_patch, test, 
+                            patch_selection='gradient', num_scales=2, blind=False):
+    """
+    Charm增强版数据加载器
+    
+    Args:
+        patch_selection: patch选择策略 ['gradient', 'entropy', 'frequency', 'random']
+        num_scales: 尺度数量
+    """
+    from ImageDataset import AIGCDatasetCharm
+    
+    data = AIGCDatasetCharm(
+        csv_file=csv_file,
+        img_dir=data_set,
+        num_patch=num_patch,
+        test=test,
+        preprocess=preprocess,
+        blind=blind,
+        patch_selection=patch_selection,
+        num_scales=num_scales)
+
+    if test:
+        shuffle = False
+    else:
+        shuffle = True
+
+    loader = DataLoader(data, batch_size=bs, shuffle=shuffle, pin_memory=True, num_workers=num_workers)
+
+    return loader
+
 def set_dataset_aigc_3k(csv_file, bs, data_set, num_workers, preprocess, num_patch, test, blind=False):
 
     data = AIGCDataset_3k(

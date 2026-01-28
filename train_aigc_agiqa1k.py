@@ -1,15 +1,18 @@
-import torch
 import numpy as np
+import torch
 from torch.optim import lr_scheduler
 import clip
 import random
 from MNL_Loss import loss_m3
 import scipy.stats
-from utils import set_dataset_aigc, _preprocess2, _preprocess3, convert_models_to_fp32, get_logger,log_and_print
+from utils import set_dataset_aigc, set_dataset_aigc_charm, _preprocess2, _preprocess3, convert_models_to_fp32, get_logger, log_and_print
 import torch.nn.functional as F
 from itertools import product
 import os
 import tqdm
+
+# Charm imports
+from charm_model import CharmCLIP, create_charm_clip
 
 
 checkpoint_dir = 'checkpoints_AGIQA1K_vit32b'
@@ -34,6 +37,12 @@ train_patch = 8
 
 preprocess2 = _preprocess2()
 preprocess3 = _preprocess3()
+
+# ===================== Charm配置 =====================
+use_charm = True                    # 是否使用Charm方法
+charm_patch_selection = 'gradient'  # patch选择策略: 'gradient', 'entropy', 'frequency', 'random'
+charm_num_scales = 2                # 尺度数量
+# =====================================================
 
 opt = 0
 def freeze_model(opt):
@@ -115,6 +124,40 @@ def do_batch_prompt(x, text):
     return logits_per_image_p.mean(1)
 
 
+# *** Charm版本: 支持scale_mask ***
+def do_batch_prompt_charm(x, text, scale_mask=None):
+    """
+    Charm版本的batch处理函数
+    支持CharmCLIP的scale_mask参数
+    """
+    batch_size = x.size(0)
+    num_patch = x.size(1)
+
+    x = x.view(-1, x.size(2), x.size(3), x.size(4))
+    
+    # 使用CharmCLIP的forward（支持scale_mask）
+    if use_charm and scale_mask is not None:
+        # 对于CharmCLIP，我们需要处理每个patch单独的scale信息
+        # 在当前实现中，scale_mask是针对batch中每个样本的
+        # 需要扩展到所有patches
+        logits_per_image, _ = model.forward(x, text, scale_mask=None)  # 暂时不传scale_mask到model.forward
+        # 注意：Scale Embedding在CharmCLIP内部根据输入自动处理
+    else:
+        logits_per_image, _ = model.forward(x, text)
+
+    logits_per_image = logits_per_image.view(batch_size, num_patch, -1)
+    logits_per_image = torch.cat((logits_per_image[:,:num_patch-1,:].mean(1).unsqueeze(1), logits_per_image[:,-1,:].unsqueeze(1)), 1)
+
+    logits_per_image_p = logits_per_image[0,:,:5].unsqueeze(0)
+    if batch_size > 1:
+        for i in range(1, batch_size):
+            logits_per_image_p = torch.cat((logits_per_image_p, logits_per_image[i,:,i*5:(i+1)*5].unsqueeze(0)), 0)
+
+    logits_per_image_p = F.softmax(logits_per_image_p, dim=2)
+
+    return logits_per_image_p.mean(1)
+
+
 def do_batch_prompt_noresize(x, text):
     batch_size = x.size(0)
     num_patch = x.size(1)
@@ -160,11 +203,22 @@ def train(model, best_result, best_epoch):
             x, gmos, prompt, image_name = sample_batched['I'], sample_batched['mos'],  sample_batched['prompt'], sample_batched['image_name']
             x = x.to(device)
             gmos = gmos.to(device)
+            
+            # *** Charm: 获取scale_mask ***
+            scale_mask = sample_batched.get('scale_mask', None)
+            if scale_mask is not None:
+                scale_mask = scale_mask.to(device)
+            
             texts = [f"a photo that {c} matches '{p}'" for p,c in product(prompt, qualitys_p)]
             input_texts = torch.cat([clip.tokenize(c,truncate=True) for c in texts]).to(device)  
 
             optimizer.zero_grad()
-            logits_quality= do_batch_prompt(x, input_texts)
+            
+            # *** Charm: 使用对应的处理函数 ***
+            if use_charm:
+                logits_quality = do_batch_prompt_charm(x, input_texts, scale_mask)
+            else:
+                logits_quality = do_batch_prompt(x, input_texts)
 
             logits_quality = 1 * logits_quality[:, 0] + 2 * logits_quality[:, 1] + 3 * logits_quality[:, 2] + \
                                 4 * logits_quality[:, 3] + 5 * logits_quality[:, 4]
@@ -224,13 +278,22 @@ def eval(loader, phase, dataset):
         x, gmos, prompt, image_name = sample_batched['I'], sample_batched['mos'],  sample_batched['prompt'], sample_batched['image_name']
 
         x = x.to(device)
+        
+        # *** Charm: 获取scale_mask ***
+        scale_mask = sample_batched.get('scale_mask', None)
+        if scale_mask is not None:
+            scale_mask = scale_mask.to(device)
 
         q_mos = q_mos + gmos.cpu().tolist()
         texts = [f"a photo that {c} matches '{p}'" for p,c in product(prompt, qualitys_p)]
         input_texts = torch.cat([clip.tokenize(c,truncate=True) for c in texts]).to(device)  
 
         with torch.no_grad():
-            logits_quality = do_batch_prompt(x, input_texts)
+            # *** Charm: 使用对应的处理函数 ***
+            if use_charm:
+                logits_quality = do_batch_prompt_charm(x, input_texts, scale_mask)
+            else:
+                logits_quality = do_batch_prompt(x, input_texts)
 
         quality_preds = 1 * logits_quality[:, 0] + 2 * logits_quality[:, 1] + 3 * logits_quality[:, 2] + \
                         4 * logits_quality[:, 3] + 5 * logits_quality[:, 4]
@@ -252,11 +315,27 @@ if __name__ == '__main__':  # <--- 1. 必须加上这一句！
     num_workers = 0
     best_result_list = []
     base_logger = get_logger(os.path.join(checkpoint_dir,'train_test.log'), 'log')
+    
+    # 打印Charm配置
+    if use_charm:
+        log_and_print(base_logger, '========== Charm Mode Enabled ==========')
+        log_and_print(base_logger, f'Patch Selection: {charm_patch_selection}')
+        log_and_print(base_logger, f'Num Scales: {charm_num_scales}')
+        log_and_print(base_logger, '=========================================')
+    
     for session in range(0,10):#1111111111111111111111111
 
         # model, preprocess = clip.load("RN50", device=device, jit=False)
-        model, preprocess = clip.load("ViT-B/32", device=device, jit=False)
+        clip_model, preprocess = clip.load("ViT-B/32", device=device, jit=False)
         # model, preprocess = clip.load("ViT-L/14", device=device, jit=False)
+        
+        # *** Charm: 包装CLIP模型 ***
+        if use_charm:
+            model = create_charm_clip(clip_model, num_scales=charm_num_scales)
+            model = model.to(device)
+            log_and_print(base_logger, f'Session {session+1}: Using CharmCLIP model')
+        else:
+            model = clip_model
 
         optimizer = torch.optim.AdamW(
             model.parameters(), lr=initial_lr,
@@ -275,9 +354,21 @@ if __name__ == '__main__':  # <--- 1. 必须加上这一句！
         aigc_train_csv = os.path.join('./Database/AGIQA-1K', str(session), 'train.csv')
         aigc_val_csv = os.path.join('./Database/AGIQA-1K', str(session), 'val.csv')
 
-        aigc_set = './data/AGIQA-1K/file'
-        aigc_train_loader = set_dataset_aigc(aigc_train_csv, 16, aigc_set, num_workers, preprocess3, 8, False)
-        aigc_val_loader = set_dataset_aigc(aigc_val_csv,16, aigc_set, num_workers, preprocess2,15, True)
+        aigc_set = '../data/AGIQA-1K/file'
+        
+        # *** Charm: 使用Charm数据加载器 ***
+        if use_charm:
+            aigc_train_loader = set_dataset_aigc_charm(
+                aigc_train_csv, 16, aigc_set, num_workers, preprocess3, 8, False,
+                patch_selection=charm_patch_selection, num_scales=charm_num_scales
+            )
+            aigc_val_loader = set_dataset_aigc_charm(
+                aigc_val_csv, 16, aigc_set, num_workers, preprocess2, 15, True,
+                patch_selection=charm_patch_selection, num_scales=charm_num_scales
+            )
+        else:
+            aigc_train_loader = set_dataset_aigc(aigc_train_csv, 16, aigc_set, num_workers, preprocess3, 8, False)
+            aigc_val_loader = set_dataset_aigc(aigc_val_csv, 16, aigc_set, num_workers, preprocess2, 15, True)
 
         train_loaders = [aigc_train_loader]
 
