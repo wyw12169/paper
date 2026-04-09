@@ -1,0 +1,78 @@
+experiment_name: agiqa3k_hcpv_clip_vitb16
+seed: 20260409
+device: cuda
+
+dataset:
+  dataset_name: AGIQA-3K
+  split_id: 1
+  csv_root: ./Database/AGIQA-3K
+  image_root: ./data/AGIQA-3K
+  parser_cache_path: ./artifacts/cache/agiqa3k/prompt_elements.jsonl
+  negative_cache_path: ./artifacts/cache/agiqa3k/counterfactuals.jsonl
+  output_root: ./artifacts/outputs/agiqa3k_hcpv_clip_vitb16
+  batch_size: 8
+  num_workers: 4
+  max_elements: 8
+  num_negatives: 4
+  image_size: 224
+  train_split_file: train.csv
+  val_split_file: val.csv
+
+model:
+  provider: open_clip
+  name: ViT-B-16
+  pretrained: laion2b_s34b_b88k
+  fallback_provider: clip
+  fallback_name: ViT-B/32
+  image_embed_dim: 512
+  text_embed_dim: 512
+  vision_width: 768
+  num_visual_layers: 12
+  adapter_dim: 256
+  type_embed_dim: 32
+  perceptual_layers: [3, 6, 9, 12]
+  dropout: 0.1
+
+training:
+  stage: 1
+  epochs:
+    "1": 5
+    "2": 10
+    "3": 3
+  amp: true
+  grad_clip_norm: 1.0
+  log_interval: 10
+  freeze_backbone_in_stage1: true
+  unfreeze_last_n_blocks_stage3: 2
+
+optimizer:
+  lr_new: 1.0e-4
+  lr_backbone: 1.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.999]
+
+loss:
+  lambda_corr: 1.0
+  lambda_qual: 1.0
+  lambda_all: 0.5
+  lambda_cf: 0.2
+  lambda_rank: 0.1
+  lambda_gate: 0.01
+  lambda_route: 0.01
+  counterfactual_margin: 0.1
+  enable_rank_loss: false
+
+runtime:
+  save_predictions: true
+  save_checkpoints: true
+  strict_cache: true
+  run_name: default
+
+ablation:
+  use_parser_cache: true
+  use_patch_pooling: true
+  use_hard_negatives: true
+  use_dynamic_routing: true
+  use_reliability_gate: true
+  use_perceptual_branch: true
+  use_softmin: true
